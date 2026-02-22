@@ -14,6 +14,7 @@ from datasets import load_dataset
 from tqdm import tqdm
 import pickle
 from itertools import chain
+import pandas as pd
 
 # Single GPU setup
 import torch
@@ -41,12 +42,13 @@ def visualise_tokens(token_values: list[bytes]) -> None:
 
 
 class SimpleBytePairEncoding:
-    def __init__(self, *, pat_str: str, mergeable_ranks: dict[bytes, int]) -> None:
+    def __init__(self, *, pat_str: str, mergeable_ranks: dict[bytes, int], merges: list[tuple[bytes, bytes]]) -> None:
         """Creates an Encoding object."""
         # A regex pattern string that is used to split the input text
         self.pat_str = pat_str
         # A dictionary mapping token bytes to their ranks. The ranks correspond to merge priority
         self.mergeable_ranks = mergeable_ranks
+        self.merges = merges
 
         self._decoder = {token: token_bytes for token_bytes, token in mergeable_ranks.items()}
         self._pat = regex.compile(pat_str)
@@ -122,8 +124,8 @@ class SimpleBytePairEncoding:
     @staticmethod
     def train(training_data: str, vocab_size: int, pat_str: str, demo: bool = False, k: int = 256):
         """Train a BPE tokeniser on some data!"""
-        mergeable_ranks = bpe_train(data=training_data, vocab_size=vocab_size, pat_str=pat_str, demo=demo, k=k)
-        return SimpleBytePairEncoding(pat_str=pat_str, mergeable_ranks=mergeable_ranks)
+        mergeable_ranks, merges = bpe_train(data=training_data, vocab_size=vocab_size, pat_str=pat_str, demo=demo, k=k)
+        return SimpleBytePairEncoding(pat_str=pat_str, mergeable_ranks=mergeable_ranks, merges=merges)
 
     @staticmethod
     def from_tiktoken(encoding):
@@ -159,9 +161,13 @@ def bpe_train(
     # First, add tokens for each individual byte value
     if vocab_size < 2**8:
         raise ValueError("vocab_size must be at least 256, so we can encode all bytes")
+
+    merges = []
     ranks = {}
+    ranks_inv = {}
     for i in range(2**8):
         ranks[bytes([i])] = i
+        ranks_inv[i] = bytes([i])
     
     # choose efficient data type
     int_type = torch.int16 if vocab_size <= (2**15) else torch.int32
@@ -186,7 +192,30 @@ def bpe_train(
     # Initialize demo text tokens outside the loop to track changes across iterations
     demo_text = (f"This is a test of our custom trained BPE tokenizer on FineWeb data.\n"
                 f"It should handle punctuation, numbers (like 42 and 3.14159), and special characters ($#@!) properly.\n"
-                f"Supercalifragilisticexpialidocious antidisestablishmentarianism!!!")
+                f"Supercalifragilisticexpialidocious antidisestablishmentarianism!!!\n"
+                f"Many words map to one token, but some don't: indivisible.\n\n"
+                f"Unicode characters like emojis may be split into many tokens containing the underlying bytes: 🤚🏾\n\n"
+                f"Sequences of characters commonly found next to each other may be grouped together: 1234567890\n\n"
+                f"Here's a sample of normal text that might appear on the web:\n"
+                f"The quick brown fox jumps over the lazy dog. This sentence contains every letter of the alphabet.\n"
+                f"Web pages often contain HTML tags like <div>, <p>, and <span>. They also have URLs: https://example.com/path?param=value&other=123\n"
+                f"Programming code appears frequently: function hello() {{ return 'Hello, world!'; }} or print(f'The answer is {{42}}').\n"
+                f"Common abbreviations: Dr. Smith, Mr. Jones, etc. Time formats: 10:30 AM, 14:45, Jan 1st, 2024.\n"
+                f"Email addresses like user@domain.com and phone numbers (555) 123-4567 are also common.\n\n"
+                f"Repeated substrings test efficiency: the the the, and and and, for for for, with with with.\n"
+                f"CamelCase words: JavaScript, HTML, CSS, API, HTTP, JSON, XML, PDF, URL, SQL.\n"
+                f"Technical terms: algorithm, optimization, neural network, machine learning, tokenization.\n"
+                f"Contractions and possessives: don't, won't, can't, it's, user's, children's.\n\n"
+                f"Edge cases: newlines\n\n\nand tabs\t\ttabs, trailing spaces   \n"
+                f"Mixed case: MiXeD CaSe WoRdS, SHOUTING TEXT, whisper text.\n"
+                f"International characters: café, naïve, résumé, piñata, Zürich, москва.\n"
+                f"Mathematical symbols: α + β = γ, ∑ᵢ₌₁ⁿ xᵢ, ∫₀^∞ e^(-x) dx.\n"
+                f"Currency and units: $19.99, €50, £25, 100kg, 5.5m, 32°C, 90°F.\n\n"
+                f"Very long words to test subword handling: pneumonoultramicroscopicsilicovolcanoconiosisPseudohypoparathyroidismFloccinaucinihilipilification.\n"
+                f"Repetitive patterns: hahahahaha, lolololol, aaaaaaaaaa, 121212121212.\n"
+                f"Mixed content: Check out this cool website! 🔥 https://bit.ly/abc123 #trending @username\n"
+                f"Final test with various punctuation: Hello... world??? Yes!!! No... Maybe??? Definitely!!!")
+
     demo_bytes = [[bytes([b]) for b in word.encode("utf-8")] for word in regex.findall(pat_str, demo_text)]
 
     # Now, use our data to figure out which merges we should make
@@ -198,30 +227,42 @@ def bpe_train(
             # where very_long < words_in_data * (avg_word_len + 1)
         
         # use separator token between words to ensure we follow regex
+        # valid_mask = torch.logical_and(torch.all(unique != SEPARATOR_TOKEN, dim=0), unique[1] != 32) # (very_long)
         valid_mask = torch.all(unique != SEPARATOR_TOKEN, dim=0) # (very_long)
         unique = unique[:, valid_mask] # (2, very_long)
         counts = counts[valid_mask] # (very_long)
 
-        pair_idx = torch.argmax(counts) # (1)
-        best_pair = unique[:, pair_idx].cpu().numpy() # (2)
+        counts, indices = torch.sort(counts, descending=True)
+        unique = unique[:, indices].cpu().numpy()
+        
+        for nth_best in range(unique.shape[-1]):
+            # Map token IDs back to the corresponding byte sequences
+            # Using the dictionary in reverse to get the bytes corresponding to these IDs
+            best_bytes = [None, None]
+            best_pair_0 = unique[0, nth_best]
+            best_pair_1 = unique[1, nth_best]
+
+            best_bytes[0] = ranks_inv[best_pair_0]
+            best_bytes[1] = ranks_inv[best_pair_1]
+
+            S0 = (32 == best_bytes[0][0])
+            S1 = (32 == best_bytes[1][0])
             
-        # Map token IDs back to the corresponding byte sequences
-        # Using the dictionary in reverse to get the bytes corresponding to these IDs
-        best_bytes = [None, None]
-        best_pair_0 = best_pair[0]
-        best_pair_1 = best_pair[1]
-        for bytes_token, id_token in ranks.items():
-            if id_token == best_pair_0:
-                best_bytes[0] = bytes_token
-            if id_token == best_pair_1:
-                best_bytes[1] = bytes_token
+            SPACE = (not S0) and S1
+
+            if not SPACE:
+                break
+            
         token_bytes = best_bytes[0] + best_bytes[1]
         new_token_id = len(ranks)
+        
         # Add the new token!
+        merges.append((best_bytes[0], best_bytes[1]))
         ranks[token_bytes] = new_token_id
+        ranks_inv[new_token_id] = token_bytes
 
         # Now merge that most common pair in all the words
-        pair_mask = (pairs[0] == best_pair[0]) & (pairs[1] == best_pair[1]) 
+        pair_mask = (pairs[0] == best_pair_0) & (pairs[1] == best_pair_1) 
         ids[:-1][pair_mask] = new_token_id
         ids[1:][pair_mask] = REMOVE_TOKEN
         keep_mask = (ids != REMOVE_TOKEN)
@@ -232,7 +273,7 @@ def bpe_train(
 
         # See the intermediate merges play out!
         if j % 100 == 0 or j in [256, vocab_size - 1]:
-            print(f"\nThe most common pair {best_pair[0]} + {best_pair[1]} "
+            print(f"\nThe most common pair {best_pair_0} + {best_pair_1} "
                     f"which makes {token_bytes} our {len(ranks)}th token")
             # Flatten the demo words into a single list of tokens for visualization
             flattened_demo_tokens = [token for word in demo_bytes for token in word]
@@ -241,7 +282,7 @@ def bpe_train(
     #print(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
             #f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB")
 
-    return ranks
+    return ranks, merges
 
 
 def fetch_fineweb_data(max_chars: int):
@@ -292,18 +333,19 @@ def fetch_fineweb_data(max_chars: int):
     local_data_path = os.path.join(data_dir, new_file_name)
     print(f"Downloading FineWeb data to {local_data_path}...")
 
-    dataset = load_dataset("HuggingFaceFW/fineweb",
-                            name="sample-10BT",
-                            split="train",
-                            streaming=True)
+    # dataset = load_dataset("HuggingFaceFW/fineweb",
+    #                         name="sample-10BT",
+    #                         split="train",
+    #                         streaming=True)
+    dataset = list(pd.read_parquet('tinycorpus_plain_text-000-of-1.parquet', engine='pyarrow')[0])
 
     text_data = []
     doc_lengths = []
     tot_len = 0
     for item in dataset:
-        text_data.append(item["text"])
-        doc_lengths.append(len(item["text"]))
-        tot_len += len(item["text"])
+        text_data.append(item)
+        doc_lengths.append(len(item))
+        tot_len += len(item)
         if tot_len >= max_chars:
             break
 
@@ -342,7 +384,23 @@ def train_simple_encoding(sample_size: int, vocab_size: int):
     gpt4_pattern = (
         r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
     )
-    enc = SimpleBytePairEncoding.train(data, vocab_size=vocab_size, pat_str=gpt4_pattern)
+    # my_pattern = (r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+""")
+    my_pattern = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+[\p{L} ]+|\p{N}|[^\s\p{L}\p{N}]++[\r\n]*"
+
+    pat_str = "|".join(
+        [
+            r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+            r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+            r"""\p{N}{1,3}""",
+            r""" ?[^\s\p{L}\p{N}]+[\r\n/]*""",
+            r"""\s*[\r\n]+""",
+            r"""\s+(?!\S)""",
+            r"""\s+""",
+        ]
+    )
+
+    pattern = pat_str
+    enc = SimpleBytePairEncoding.train(data, vocab_size=vocab_size, pat_str=pattern)
     
     # Test the tokenizer with a simple example
     test_str = f"hello world"
@@ -369,6 +427,7 @@ def save_tokenizer(enc, vocab_size, sample_size):
     tokenizer_data = {
         "pat_str": enc.pat_str,
         "mergeable_ranks": enc.mergeable_ranks,
+        "merges": enc.merges,
     }
     
     # Save the tokenizer data
@@ -386,16 +445,16 @@ def load_tokenizer(tokenizer_path):
         pat_str=tokenizer_config['pat_str'],
         mergeable_ranks=tokenizer_config['mergeable_ranks'],
         special_tokens={
-            "<|endoftext|>": len(tokenizer_config['mergeable_ranks']),
+            "<|end_of_text|>": len(tokenizer_config['mergeable_ranks']),
         }
     )
-    eot = enc._special_tokens['<|endoftext|>']
+    eot = enc._special_tokens['<|end_of_text|>']
     return enc, eot
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train a custom BPE tokenizer")
-    parser.add_argument("-n", "--samples", type=int, default=2**20, 
+    parser.add_argument("-n", "--samples", type=int, default=2**27, 
         help=(f"Maximum number of text characters to use for training"))
     parser.add_argument("-v", "--vocabsize", type=int, default=1000, 
         help="Size of the vocabulary to train (minus <|endoftext|>)")
@@ -442,4 +501,3 @@ if __name__ == "__main__":
         print("\nSome token-to-text mappings:")
         for i, token in enumerate(tokens[:10]):  # Show first 10 tokens
             print(f"Token {token} → '{enc.decode([token])}'")
-    
